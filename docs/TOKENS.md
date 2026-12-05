@@ -7,7 +7,7 @@ A bot that wants a paid story needs a **license token**. It sends the token on e
 | Standard? | Yes, the token exchange RSL defines | No; only the `Authorization: License` header is standard |
 | Who uses it | Crawlers built to the RSL spec | Anyone who bought credit through the Stripe link |
 | Token | A short-lived `access_token` for one story | The account's `client_secret`, used directly |
-| Status | **Built (v0.5)** | **Built (v0.2+)** |
+| Status | **Built (v0.5); tested end to end on staging, Dec. 4, 2026** | **Built (v0.2+)** |
 
 ```mermaid
 sequenceDiagram
@@ -83,7 +83,7 @@ Implementation notes (v0.5):
 
 OLP errors follow the spec: `invalid_request`, `invalid_client`, `invalid_license`, `invalid_token` and `insufficient_scope`. RSL's `/key` endpoint, for encrypted content, isn't needed.
 
-## Path B: direct (built today)
+## Path B: direct (built)
 
 The bot skips the token exchange and sends its **client secret** as the license token: `Authorization: License <client_secret>`. The Worker calls `/authorize`, and the plugin charges the account by group, at the license's price, per scrape or per version. This is simpler, but a crawler built strictly to the RSL spec won't know to do it. Path A is for those crawlers.
 
@@ -99,6 +99,47 @@ A story license can name someone else's RSL license server, such as a collective
 
 Valid answers are cached up to 5 minutes (never past the token's `exp`), invalid ones 1 minute. The Worker can also cache a per-version license for up to `LICENSE_TTL` (1 hour by default), so a revoked token may keep working that long. Nothing is charged locally; each accepted fetch (per-scrape) or each story version (per-version) is logged in the payments log with via `outside` at list price, under an `ext-` account ID derived from the token. The token itself is never stored. This site's own Path A/B tokens are not accepted for licenses sold by an outside server.
 
+## Tested end to end (Dec. 4, 2026)
+
+A test crawler, `tests/crawler-olp-test.py` (Python standard library only), ran Path A on the staging site with an account funded through a Stripe sandbox:
+
+1. `GET` the story with no token: **402**, with the terms (0.001 USD per story version) and the license server's address.
+2. Read `<content server>` and `<content url>` from the terms. The token is requested for the story URL named in the license, which can differ from the address fetched (for example, a Worker on a test domain).
+3. `POST {server}/token`: token issued; balance 5.00 → 4.999 USD.
+4. `GET` the story with `Authorization: License <token>`: **200**, the full story.
+5. Same request again: **200**, 0.00 charged (same story version).
+6. `POST {server}/introspect`: `active: true`.
+
+The script prints the balance before and after, and never prints the client secret or the token.
+
+On staging, the license server was reached through the Worker. The host challenges requests that claim an AI company's user agent from the wrong IP address, which a test crawler always does. That route is for testing only; in production, bots must reach the license server in a way the host (or the Worker) can verify.
+
+## How bots pay: topping up credit
+
+A bot can't pay at the Stripe Payment Link. That page is a checkout form for a person, with a card field, and it may show a challenge. So the account is opened and topped up by a person or a contract, and bots spend the prepaid balance.
+
+Ways an account can be funded:
+
+- **A person pays the Payment Link**, and pays again with `?client_reference_id=<client ID>` to top up the same account.
+- **An invoice or contract**: the publisher creates or credits the account under **Payments → Licensee accounts**.
+- **Auto-recharge** on the AI company's side, if it saves a card with the publisher's Stripe account (not built).
+- **Machine payment layers**, such as Cloudflare's Pay Per Crawl or x402, where the bot's operator pays per request through an intermediary (not built).
+- **A licensing collective or vendor** running its own license server, which collects payment and pays the publisher (supported through the outside license server option).
+
+When the balance runs out, the bot gets 402 again. There is no low-balance alert yet; it is on the roadmap. `GET /wp-json/rsl-newsroom/v1/balance` with the license token shows the balance and the top-up link.
+
+## Proving who the bot is: Web Bot Auth (0.9.0)
+
+Groups and prices are picked by user agent, which is easy to fake. The Worker can optionally check **Web Bot Auth** signatures (IETF draft-ietf-webbotauth-httpsig-protocol, built on RFC 9421). A signing bot sends `Signature`, `Signature-Input` and `Signature-Agent` headers; the Worker fetches the operator's public keys from `/.well-known/http-message-signatures-directory`, but only for operators on the group's trusted list.
+
+| Setting | What happens |
+|---|---|
+| Off (default) | No check |
+| Monitor | Checks and records the result; refuses no one |
+| Require | A bot in a group with listed signers must send a valid signature from one of them; forged signatures are refused in any group |
+
+Each result (`verified`, `invalid`, `unsigned`, `untrusted`, `unverified`) is recorded in the payments log. Web Bot Auth answers "who is this?"; the license token answers "has it paid?". The setting can be changed in WordPress under **Payments → Edge enforcement → Worker settings**.
+
 ## What both paths share
 
 - **Group pricing.** The price comes from the requesting bot's group (by User-Agent) and the story's template.
@@ -108,8 +149,9 @@ Valid answers are cached up to 5 minutes (never past the token's `exp`), invalid
 
 ## Open questions
 
-- **How OLP clients fund an account.** RSL's OLP defines the token exchange, not how a client pays the license server. Here the account is funded through Stripe or a direct deal, which still needs a person. Fully automated machine payment, for example x402, which RSL lists under `<accepts>`, would be a third path.
-- **Which group an OLP token belongs to.** v0.5 uses the User-Agent of the `/olp/token` request. Registering a bot name on the account would be harder to fake.
+- **How OLP clients fund an account.** RSL's OLP defines the token exchange, not how a client pays the license server. Here the account is funded through Stripe or a direct deal, which still needs a person (see [How bots pay](#how-bots-pay-topping-up-credit)). Fully automated machine payment, for example x402, which RSL lists under `<accepts>`, would be a third path.
+- **Which group an OLP token belongs to.** v0.5 uses the User-Agent of the `/olp/token` request. Registering a bot name on the account would be harder to fake. Web Bot Auth (0.9.0) can prove identity on story fetches when bots sign their requests.
+- **Verifying bots in production.** With the Worker in front of a hosted WordPress site, bots' calls to the license server reach the host from the Worker's addresses, not the bot's. Before production, bots will be verified by Web Bot Auth or an IP check in the Worker, a host allowlist for the license server, or a separately hosted license server.
 - **Token lifetime (`expires_in`).** v0.5 uses 30 days for per-version tokens and 1 day for per-scrape tokens. Both are easy to change.
 - **Setting `server` on paid licenses.** This obliges RSL-compliant bots to use Path A. Bots holding a Stripe secret can still use Path B.
 - **Outside servers' introspection details.** OLP leaves some response fields open. The plugin requires `active`, honors `permitted` and `exp`, and reads the licensee name from `client_id`, `sub` or `username`. A real collective's server should be tested before going live.
